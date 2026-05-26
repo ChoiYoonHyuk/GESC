@@ -1,6 +1,6 @@
 import argparse
 import math
-from typing import Optional, List
+from typing import Optional
 
 import torch
 import torch.nn as nn
@@ -20,8 +20,15 @@ def nan_to_num_safe(x: Tensor, nan=0.0, posinf=0.0, neginf=0.0) -> Tensor:
         xr = torch.view_as_real(x)
         xr = torch.nan_to_num(xr, nan=nan, posinf=posinf, neginf=neginf)
         return torch.view_as_complex(xr)
-    else:
-        return torch.nan_to_num(x, nan=nan, posinf=posinf, neginf=neginf)
+    return torch.nan_to_num(x, nan=nan, posinf=posinf, neginf=neginf)
+
+
+def complex_sqnorm(x: Tensor, dim=-1, keepdim=False) -> Tensor:
+    return (x.real.pow(2) + x.imag.pow(2)).sum(dim=dim, keepdim=keepdim)
+
+
+def complex_norm(x: Tensor, dim=-1, keepdim=False, eps: float = 1e-12) -> Tensor:
+    return torch.sqrt(torch.clamp(complex_sqnorm(x, dim=dim, keepdim=keepdim), min=eps))
 
 
 def cross_entropy_with_label_smoothing(pred, target, smoothing=0.0):
@@ -36,10 +43,15 @@ def cross_entropy_with_label_smoothing(pred, target, smoothing=0.0):
     return torch.mean(torch.sum(-true_dist * log_probs, dim=1))
 
 
-def dropedge(edge_index: Tensor, p: float, training: bool) -> Tensor:
-    if p <= 0.0 or (not training): return edge_index
+def dropedge(edge_index: Tensor, p: float, training: bool, return_mask: bool = False):
     E = edge_index.size(1)
+    if p <= 0.0 or not training:
+        if return_mask:
+            return edge_index, torch.ones(E, dtype=torch.bool, device=edge_index.device)
+        return edge_index
     keep = torch.rand(E, device=edge_index.device) > p
+    if return_mask:
+        return edge_index[:, keep], keep
     return edge_index[:, keep]
 
 
@@ -56,7 +68,8 @@ def js_consistency(logits1: Tensor, logits2_detached: Tensor, T: float = 2.0) ->
 
 def complex_linear(x: Tensor, W: Tensor, b: Optional[Tensor] = None) -> Tensor:
     y = x @ W.transpose(0, 1)
-    if b is not None: y = y + b
+    if b is not None:
+        y = y + b
     return y
 
 
@@ -83,12 +96,18 @@ class ComplexLinear(nn.Module):
 
 
 class ModReLU(nn.Module):
-    def __init__(self, features: int):
+    def __init__(self, features: int, eps: float = 1e-6, paper: bool = False):
         super().__init__()
         self.b = nn.Parameter(torch.zeros(features, dtype=torch.float))
+        self.eps = eps
+        self.paper = paper
 
     def forward(self, z: Tensor) -> Tensor:
         mag = torch.abs(z)
+        if self.paper:
+            gated = F.relu(mag + self.b)
+            out = gated * (z / (mag + self.eps))
+            return nan_to_num_safe(out)
         mag = torch.clamp(mag, min=1e-6)
         gated = F.relu(mag + self.b)
         out = gated * (z / mag)
@@ -96,30 +115,38 @@ class ModReLU(nn.Module):
 
 
 class NodeNorm(nn.Module):
-    def __init__(self, eps: float = 1e-5):
+    def __init__(self, eps: float = 1e-5, paper: bool = False):
         super().__init__()
         self.eps = eps
+        self.paper = paper
 
     def forward(self, x: Tensor) -> Tensor:
         if torch.is_complex(x):
+            if self.paper:
+                mean = x.mean(dim=-1, keepdim=True)
+                centered = x - mean
+                var = (centered.real.pow(2) + centered.imag.pow(2)).mean(dim=-1, keepdim=True)
+                std = torch.sqrt(torch.clamp(var, min=0.0))
+                return nan_to_num_safe(centered / (std + self.eps))
             xr = torch.view_as_real(x)
             mean = xr.mean(dim=-2, keepdim=True)
             std = xr.std(dim=-2, keepdim=True)
             std = torch.clamp(std, min=self.eps)
             xn = (xr - mean) / std
             return torch.view_as_complex(torch.nan_to_num(xn))
-        else:
-            mean = x.mean(dim=-1, keepdim=True)
-            std = x.std(dim=-1, keepdim=True)
-            std = torch.clamp(std, min=self.eps)
-            out = (x - mean) / std
-            return torch.nan_to_num(out)
+        mean = x.mean(dim=-1, keepdim=True)
+        std = x.std(dim=-1, keepdim=True)
+        std = torch.clamp(std, min=self.eps)
+        out = (x - mean) / std
+        return torch.nan_to_num(out)
 
 
 class GETSICSoftmaxLayer(nn.Module):
     def __init__(self, dim: int, num_heads: int = 4,
                  gamma: float = 1.0, use_bias: bool = False, attn_dropout: float = 0.5,
-                 use_activation: bool = True, use_nodenorm: bool = True):
+                 use_activation: bool = True, use_nodenorm: bool = True,
+                 sic_eps: float = 1e-6, attn_lambda: float = 1.0,
+                 legacy_compat: bool = True):
         super().__init__()
         self.in_dim = dim
         self.out_dim = dim
@@ -127,17 +154,39 @@ class GETSICSoftmaxLayer(nn.Module):
         self.gamma = gamma
         self.attn_dropout = attn_dropout
         self.use_activation = use_activation
+        self.sic_eps = sic_eps
+        self.attn_lambda = attn_lambda
+        self.legacy_compat = legacy_compat
         self.W = nn.ModuleList([ComplexLinear(dim, dim, bias=use_bias) for _ in range(self.M)])
         self.Q = nn.ModuleList([ComplexLinear(dim, dim, bias=False) for _ in range(self.M)])
         self._msg_gate = nn.Parameter(torch.tensor(0.5))
-        self.act = ModReLU(dim) if use_activation else nn.Identity()
-        self.nodenorm = NodeNorm() if use_nodenorm else nn.Identity()
+        self.sign_c = nn.Parameter(torch.ones(self.M))
+        self.sign_d = nn.Parameter(torch.zeros(self.M))
+        self.res_gate_a = nn.Parameter(torch.zeros(self.M, 3))
+        self.log_gamma = nn.Parameter(torch.full((self.M,), math.log(max(gamma, 1e-12))))
+        self.act = ModReLU(dim, eps=sic_eps, paper=not legacy_compat) if use_activation else nn.Identity()
+        self.nodenorm = NodeNorm(eps=sic_eps, paper=not legacy_compat) if use_nodenorm else nn.Identity()
 
     @property
     def msg_gate(self):
         return torch.sigmoid(self._msg_gate)
 
-    def forward(self, h: Tensor, edge_index: Tensor, sic_strength: float = 0.0) -> Tensor:
+    def _transport(self, Wh_src: Tensor, edge_phase: Optional[Tensor]) -> Tensor:
+        if edge_phase is None:
+            return Wh_src
+        if torch.is_complex(edge_phase):
+            phase = edge_phase
+        else:
+            phase = torch.polar(torch.ones_like(edge_phase), edge_phase)
+        return Wh_src * phase.unsqueeze(-1).to(Wh_src.dtype)
+
+    def forward(self, h: Tensor, edge_index: Tensor, sic_strength: float = 0.0,
+                edge_phase: Optional[Tensor] = None) -> Tensor:
+        if self.legacy_compat:
+            return self._forward_legacy(h, edge_index, sic_strength)
+        return self._forward_paper(h, edge_index, sic_strength, edge_phase)
+
+    def _forward_legacy(self, h: Tensor, edge_index: Tensor, sic_strength: float = 0.0) -> Tensor:
         src, dst = edge_index
         N = h.size(0)
         h_src_in = h[src]
@@ -163,16 +212,74 @@ class GETSICSoftmaxLayer(nn.Module):
             alpha = softmax(logits, dst, num_nodes=N)
             alpha = torch.nan_to_num(alpha)
             alpha = F.dropout(alpha, p=self.attn_dropout, training=self.training)
-            
             base = gate * r_attn + (1.0 - gate) * transported
             with torch.no_grad():
                 sim = F.cosine_similarity(h_src_in.real, h_dst_in.real, dim=-1).clamp(min=-1.0, max=1.0)
-                sign = torch.sign(sim)  # -1, 0, +1
+                sign = torch.sign(sim)
             sign = sign.to(base.dtype).unsqueeze(-1)
             base = base * (0.5 + 0.5 * sign)
-            
             base = nan_to_num_safe(base)
             msg = (alpha.unsqueeze(-1).to(base.dtype)) * base
+            msg = nan_to_num_safe(msg)
+            updates_sum.index_add_(0, dst, msg)
+        h_new = h + updates_sum
+        h_new = nan_to_num_safe(h_new)
+        h_new = self.nodenorm(h_new)
+        h_next = self.act(h_new)
+        return h_next
+
+    def _forward_paper(self, h: Tensor, edge_index: Tensor, sic_strength: float = 0.0,
+                       edge_phase: Optional[Tensor] = None) -> Tensor:
+        src, dst = edge_index
+        N = h.size(0)
+        h_src_in = h[src]
+        h_dst_in = h[dst]
+        h_dst_norm2 = complex_sqnorm(h_dst_in, dim=1, keepdim=True)
+        denom = h_dst_norm2 + self.sic_eps
+        updates_sum = torch.zeros((N, self.out_dim), dtype=torch.cfloat, device=h.device)
+        lam = min(1.0, max(0.0, float(self.attn_lambda)))
+        for m in range(self.M):
+            Wh_src = self.W[m](h_src_in)
+            transported = nan_to_num_safe(self._transport(Wh_src, edge_phase))
+            hi_conj_dot = torch.sum(torch.conj(h_dst_in) * transported, dim=1, keepdim=True)
+            hi_conj_dot = nan_to_num_safe(hi_conj_dot)
+            proj = h_dst_in * (hi_conj_dot / denom)
+            proj = nan_to_num_safe(proj)
+            r_attn = transported - sic_strength * proj
+            r_attn = nan_to_num_safe(r_attn)
+            Qhi = nan_to_num_safe(self.Q[m](h_dst_in))
+            s = torch.sum(torch.conj(Qhi) * r_attn, dim=1)
+            s = nan_to_num_safe(s)
+            q_norm = complex_norm(Qhi, dim=1)
+            r_norm = complex_norm(r_attn, dim=1)
+            nu_gate = q_norm * r_norm + self.sic_eps
+            rho = torch.real(s / nu_gate)
+            rho = torch.nan_to_num(rho)
+            xi = torch.sigmoid(self.sign_c[m] * rho + self.sign_d[m])
+            bar_r = xi.unsqueeze(-1).to(r_attn.dtype) * r_attn
+            bar_r = nan_to_num_safe(bar_r)
+            gate_feat = torch.stack([
+                torch.log1p(complex_norm(bar_r, dim=1)),
+                torch.log1p(complex_norm(transported, dim=1)),
+                torch.log1p(torch.abs(s))
+            ], dim=-1)
+            g = torch.sigmoid(torch.sum(gate_feat * self.res_gate_a[m].unsqueeze(0), dim=-1))
+            g = torch.nan_to_num(g)
+            msg_hat = g.unsqueeze(-1).to(r_attn.dtype) * bar_r + (1.0 - g).unsqueeze(-1).to(transported.dtype) * transported
+            msg_hat = nan_to_num_safe(msg_hat)
+            s_tilde = torch.sum(torch.conj(Qhi) * msg_hat, dim=1)
+            s_tilde = nan_to_num_safe(s_tilde)
+            msg_norm = complex_norm(msg_hat, dim=1)
+            nu_attn = q_norm * msg_norm + self.sic_eps
+            norm_align = torch.real(s_tilde / nu_attn)
+            norm_align = torch.nan_to_num(norm_align)
+            gamma_m = torch.exp(self.log_gamma[m])
+            logits = gamma_m * (lam * torch.abs(s_tilde) / math.sqrt(self.out_dim) + (1.0 - lam) * norm_align)
+            logits = torch.nan_to_num(logits)
+            alpha = softmax(logits, dst, num_nodes=N)
+            alpha = torch.nan_to_num(alpha)
+            alpha = F.dropout(alpha, p=self.attn_dropout, training=self.training)
+            msg = alpha.unsqueeze(-1).to(msg_hat.dtype) * msg_hat
             msg = nan_to_num_safe(msg)
             updates_sum.index_add_(0, dst, msg)
         h_new = h + updates_sum
@@ -186,7 +293,9 @@ class GETSICSoftmaxNet(nn.Module):
     def __init__(self, in_dim: int, hidden_dim: int, num_classes: int, edge_index: Tensor, num_nodes: int,
                  num_heads: int = 4, gamma: float = 1.0, attn_dropout: float = 0.5,
                  feat_dropout: float = 0.5, layers: int = 3, sic_first: float = 0.5,
-                 alpha_skip: float = 0.1, jk_mode: str = "concat", use_nodenorm: bool = True):
+                 alpha_skip: float = 0.1, jk_mode: str = "concat", use_nodenorm: bool = True,
+                 sic_eps: float = 1e-6, attn_lambda: float = 1.0,
+                 legacy_compat: bool = True, use_edge_transport: bool = False):
         super().__init__()
         assert jk_mode in ["concat", "mean"]
         self.edge_index = edge_index
@@ -196,14 +305,18 @@ class GETSICSoftmaxNet(nn.Module):
         self.alpha_skip = alpha_skip
         self.layers_num = layers
         self.jk_mode = jk_mode
+        self.legacy_compat = legacy_compat
+        self.use_edge_transport = use_edge_transport
         self.enc = ComplexLinear(in_dim, hidden_dim, bias=True)
         self.layers = nn.ModuleList([
             GETSICSoftmaxLayer(hidden_dim, num_heads=num_heads, gamma=gamma,
                                attn_dropout=attn_dropout, use_activation=(i < layers-1),
-                               use_nodenorm=use_nodenorm)
+                               use_nodenorm=use_nodenorm, sic_eps=sic_eps,
+                               attn_lambda=attn_lambda, legacy_compat=legacy_compat)
             for i in range(layers)
         ])
-        self.sic_vals = [sic_first] + [0.0]*(layers-1)
+        self.sic_vals = [sic_first] + [0.0] * (layers - 1)
+        self.edge_phase = nn.Parameter(torch.zeros(edge_index.size(1))) if use_edge_transport else None
         if jk_mode == "concat":
             cls_in = hidden_dim * 2 * layers
         else:
@@ -212,15 +325,31 @@ class GETSICSoftmaxNet(nn.Module):
         self.cls_drop = nn.Dropout(0.5)
         self.cls = nn.Linear(cls_in, num_classes)
 
-    def forward(self, x_real, edge_index_override=None):
+    def _edge_phase_for(self, edge_index_override=None, edge_phase_mask: Optional[Tensor] = None,
+                        edge_phase_override: Optional[Tensor] = None):
+        if not self.use_edge_transport or self.edge_phase is None:
+            return None
+        if edge_phase_override is not None:
+            return edge_phase_override
+        if edge_phase_mask is not None:
+            return self.edge_phase[edge_phase_mask]
+        if edge_index_override is None:
+            return self.edge_phase
+        if edge_index_override.size(1) == self.edge_index.size(1):
+            return self.edge_phase
+        return None
+
+    def forward(self, x_real, edge_index_override=None, edge_phase_mask: Optional[Tensor] = None,
+                edge_phase_override: Optional[Tensor] = None):
         x_real = self.feat_drop(x_real)
         x = x_real.to(torch.cfloat)
         h = self.enc(x)
         h0 = h.detach()
         ei = self.edge_index if edge_index_override is None else edge_index_override
+        edge_phase = self._edge_phase_for(edge_index_override, edge_phase_mask, edge_phase_override)
         hs = []
         for i, layer in enumerate(self.layers):
-            h_new = layer(h, ei, sic_strength=self.sic_vals[i])
+            h_new = layer(h, ei, sic_strength=self.sic_vals[i], edge_phase=edge_phase)
             h = (1.0 - self.alpha_skip) * h_new + self.alpha_skip * h0
             hs.append(h)
         h_out = torch.cat(hs, dim=-1) if self.jk_mode == "concat" else torch.stack(hs, dim=0).mean(dim=0)
@@ -252,8 +381,8 @@ def load_dataset(data_id: int, device: Optional[torch.device] = None):
     else:
         dataset = WebKB(root='/tmp/Wisconsin', name='Wisconsin')
     data = dataset[0]
-    if device is not None: data = data.to(device)
-    num_class = dataset.num_classes
+    if device is not None:
+        data = data.to(device)
     if data.train_mask.dim() == 2:
         data.train_mask = data.train_mask[:, 0]
         data.val_mask = data.val_mask[:, 0]
@@ -286,7 +415,7 @@ def correct_and_smooth_compat(
             autoscale=autoscale
         )
         y_true_m = y[train_mask]
-        y_corr   = cs.correct(y_soft, y_true_m, train_mask, edge_index)
+        y_corr = cs.correct(y_soft, y_true_m, train_mask, edge_index)
         y_smooth = cs.smooth(y_corr, y_true_m, train_mask, edge_index)
         y_smooth = torch.nan_to_num(y_smooth, 0.0, 0.0, 0.0)
         y_smooth = y_smooth / (y_smooth.sum(dim=-1, keepdim=True) + 1e-12)
@@ -294,7 +423,7 @@ def correct_and_smooth_compat(
 
 
 def train_main():
-    parser = argparse.ArgumentParser(description="GET-SIC++ (stable)")
+    parser = argparse.ArgumentParser(description="GET-SIC++ paper-aligned")
     parser.add_argument('data', type=int, help='0=Cora,1=Citeseer,2=Pubmed,3=Chameleon,4=Squirrel,5=Actor,6=Cornell,7=Texas,else=Wisconsin')
     parser.add_argument('--device', type=str, default='cuda' if torch.cuda.is_available() else 'cpu')
     parser.add_argument('--epochs', type=int, default=1000)
@@ -308,7 +437,7 @@ def train_main():
     parser.add_argument('--layers', type=int, default=2)
     parser.add_argument('--sic_first', type=float, default=1.5)
     parser.add_argument('--alpha_skip', type=float, default=0.1)
-    parser.add_argument('--jk', type=str, default='concat', choices=['concat','mean'])
+    parser.add_argument('--jk', type=str, default='concat', choices=['concat', 'mean'])
     parser.add_argument('--use_nodenorm', action='store_true', default=True)
     parser.add_argument('--label_smooth', type=float, default=0)
     parser.add_argument('--dropedge', type=float, default=0)
@@ -330,8 +459,12 @@ def train_main():
     parser.add_argument('--preprop_K', type=int, default=10)
     parser.add_argument('--preprop_alpha', type=float, default=0.1)
     parser.add_argument('--preprop_dropout', type=float, default=0.0)
+    parser.add_argument('--paper_mode', action='store_true', default=False)
+    parser.add_argument('--use_edge_transport', action='store_true', default=False)
+    parser.add_argument('--sic_eps', type=float, default=1e-6)
+    parser.add_argument('--attn_lambda', type=float, default=1.0)
     args = parser.parse_args()
-        
+
     device = torch.device(args.device)
     dataset, data = load_dataset(args.data, device=device)
 
@@ -359,6 +492,10 @@ def train_main():
         alpha_skip=args.alpha_skip,
         jk_mode=args.jk,
         use_nodenorm=args.use_nodenorm,
+        sic_eps=args.sic_eps,
+        attn_lambda=args.attn_lambda,
+        legacy_compat=not args.paper_mode,
+        use_edge_transport=args.use_edge_transport,
     ).to(device)
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
@@ -371,10 +508,16 @@ def train_main():
 
     for epoch in tqdm(range(1, args.epochs + 1)):
         model.train()
-        ei1 = dropedge(data.edge_index, args.dropedge, training=True)
-        ei2 = dropedge(data.edge_index, args.dropedge, training=True)
-        logits1 = model(data.x, edge_index_override=ei1)
-        logits2 = model(data.x, edge_index_override=ei2)
+        if args.use_edge_transport and args.paper_mode:
+            ei1, mask1 = dropedge(data.edge_index, args.dropedge, training=True, return_mask=True)
+            ei2, mask2 = dropedge(data.edge_index, args.dropedge, training=True, return_mask=True)
+            logits1 = model(data.x, edge_index_override=ei1, edge_phase_mask=mask1)
+            logits2 = model(data.x, edge_index_override=ei2, edge_phase_mask=mask2)
+        else:
+            ei1 = dropedge(data.edge_index, args.dropedge, training=True)
+            ei2 = dropedge(data.edge_index, args.dropedge, training=True)
+            logits1 = model(data.x, edge_index_override=ei1)
+            logits2 = model(data.x, edge_index_override=ei2)
         ce = cross_entropy_with_label_smoothing(
             logits1[data.train_mask],
             data.y[data.train_mask],
@@ -426,7 +569,7 @@ def train_main():
             test_acc = (pred[data.test_mask] == data.y[data.test_mask]).float().mean().item()
             if val_acc > best_val_acc:
                 best_val_acc = val_acc
-            if test_acc > best_test_acc:    
+            if test_acc > best_test_acc:
                 best_test_acc = test_acc
                 best_state = copy.deepcopy(model.state_dict())
                 bad = 0
