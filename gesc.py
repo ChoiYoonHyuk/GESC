@@ -569,7 +569,6 @@ def train_main():
             test_acc = (pred[data.test_mask] == data.y[data.test_mask]).float().mean().item()
             if val_acc > best_val_acc:
                 best_val_acc = val_acc
-            if test_acc > best_test_acc:
                 best_test_acc = test_acc
                 best_state = copy.deepcopy(model.state_dict())
                 bad = 0
